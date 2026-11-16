@@ -369,3 +369,106 @@ O usuário informa no contexto que alguns fluxos foram testados manualmente. Ess
 - **Empresa bloqueada:** o proxy e o painel consultam o estado atual e devem negar `/painel/**` mesmo com sessão aberta; guardas SELECT também verificam status. A sessão Auth não é revogada, APIs empresariais ainda não existem e a negação de escrita direta depende de políticas remotas não inspecionadas.
 - **Privilégios administrativos:** as APIs existentes verificam `getUser()` e papel administrativo no servidor antes de usar chave privilegiada; a RPC local é concedida apenas a `service_role`. Falta comprovar que políticas/grants remotos impedem alteração direta de `role` e `company_id` por usuário empresarial.
 - **Resultado:** typecheck, lint e build passaram, mas não são testes de segurança. Sem consulta/teste remoto das políticas e funções, o veredito é **PARCIALMENTE VALIDADO**.
+
+# Adendo — auditoria estática dos caminhos de escrita em companies e profiles
+
+**Data e hora:** 16/11/2026 às 11:42 (America/Fortaleza)
+**Escopo:** análise somente de leitura do código local para localizar operações que possam inserir, atualizar ou excluir dados em `public.companies` e `public.profiles`, revisar autorização dos caminhos encontrados e separar evidência local do que depende do Supabase remoto.
+
+## 1. Estado da solicitação
+
+Esta etapa específica ainda não constava no relatório. A análise abaixo foi feita sem conexão ou consulta ao Supabase. O contexto remoto descrito pelo usuário foi tratado como informação fornecida, não como resultado verificado nesta execução.
+
+Foi feita alteração somente neste arquivo de relatório, conforme solicitado. Nenhum arquivo de código, migration ou dado remoto foi alterado.
+
+## 2. Inventário de caminhos de escrita encontrados
+
+### 2.1 Criação de empresa e perfil pelo endpoint administrativo
+
+- `app/api/admin/companies/route.ts:30-40` — o handler `POST` chama `getAdminAuthorization()` antes de processar a solicitação e rejeita origem não confiável. A validação é feita no servidor.
+- `app/api/admin/companies/route.ts:103-125` — depois dessas verificações, cria cliente privilegiado, envia convite pelo Supabase Auth e chama a RPC `admin_create_company_for_user` com nome, nome completo e ID retornado pelo convite.
+- `supabase/migrations/20261030000100_admin_company_management.sql:44-59,70-89` — a RPC é `SECURITY INVOKER`, fixa `search_path` vazio, exige `auth.role() = service_role` e insere uma linha em `public.companies` e outra em `public.profiles`. O perfil criado recebe `role = 'company_user'` e `company_id` da empresa recém-criada.
+- `supabase/migrations/20261030000100_admin_company_management.sql:95-98` — a migration revoga execução de `PUBLIC`, `anon` e `authenticated` e concede `EXECUTE` a `service_role`.
+- `app/api/admin/companies/route.ts:135-188` — após falha no RPC, o handler consulta profile e company para detectar se a transação foi concluída. Se não encontra profile, chama `admin.auth.admin.deleteUser` para remover o usuário Auth recém-convidado. Essa chamada altera o registro de usuário no Supabase Auth; não é um `DELETE` explícito em `public.profiles` ou `public.companies`. Efeitos indiretos por foreign keys ou triggers dependem do estado remoto e não foram verificados.
+
+**Classificação:** **CONFIRMADO NO CÓDIGO** — há criação indireta de registros nas duas tabelas por RPC, acessível pelo endpoint depois de autenticação e autorização administrativa no servidor. **DEPENDE DA CONFIGURAÇÃO REMOTA DO SUPABASE** — a proteção efetiva da RPC depende de a definição e os privilégios implantados corresponderem à migration; a migration ledger indicada no contexto não foi encontrada na consulta remota anterior relatada pelo usuário.
+
+### 2.2 Alteração do status de uma empresa
+
+- `app/api/admin/companies/[id]/route.ts:10-22` — o handler `PATCH` exige autorização administrativa antes de continuar.
+- `app/api/admin/companies/[id]/route.ts:24-53` — valida origem, UUID e status permitido (`active` ou `blocked`).
+- `app/api/admin/companies/[id]/route.ts:55-62` — só então instancia o cliente administrativo e executa `.update()` em `companies`, filtrado pelo ID informado.
+
+**Classificação:** **CONFIRMADO NO CÓDIGO** — existe caminho de update em `companies`, protegido por verificação server-side de usuário e perfil administrativo. O cliente privilegiado não é criado antes da autorização neste handler.
+
+### 2.3 Alterações em profiles e exclusões diretas
+
+- A busca estática por operações `.insert()`, `.update()`, `.upsert()`, `.delete()` e chamadas RPC no código de `app`, `lib` e `proxy.ts` encontrou o update administrativo de `companies` acima e a RPC de criação. Não encontrou chamada TypeScript que faça escrita direta em `profiles`, nem exclusão direta em `companies` ou `profiles`.
+- A única escrita em `profiles` encontrada no código versionado é o `INSERT` dentro da RPC descrita acima (`supabase/migrations/20261030000100_admin_company_management.sql:74-89`).
+- `app/api/admin/companies/route.ts:137-158` apenas lê `profiles` e `companies` durante a verificação compensatória.
+- `app/painel/page.tsx:26,43`, `app/painel/empresas/page.tsx:15`, `proxy.ts:65-80` e `lib/admin-auth.ts:22-26` contêm leituras, não escritas, dessas tabelas.
+- A busca por Server Actions não encontrou diretivas `'use server'` no escopo pesquisado (`app`, `lib`, `proxy.ts`). As rotas de API encontradas são `app/api/admin/companies/route.ts` e `app/api/admin/companies/[id]/route.ts`.
+
+**Classificação:** **NÃO ENCONTRADO NO CÓDIGO ANALISADO** — não foi localizado caminho de usuário comum para alterar `profiles.role` ou `profiles.company_id`, nem para excluir diretamente empresas ou perfis. Isso não exclui triggers, funções ou objetos remotos não presentes no repositório.
+
+## 3. Identidade, autorização e risco de elevação de privilégio
+
+- `lib/admin-auth.ts:11-20` valida a sessão com `supabase.auth.getUser()` no servidor.
+- `lib/admin-auth.ts:22-35` busca o profile correspondente ao ID autenticado e só autoriza quando `role === 'rumofalcao_admin'` e `company_id === null`. Erro ou ausência de profile resulta em negação.
+- Os dois handlers que usam o cliente privilegiado chamam essa autorização primeiro: `app/api/admin/companies/route.ts:30-40,103-105` e `app/api/admin/companies/[id]/route.ts:10-12,55-59`.
+- A RPC local recebe `p_user_id`, mas limita a chamada a `service_role`; não há execução concedida a `authenticated` na migration (`supabase/migrations/20261030000100_admin_company_management.sql:57-59,95-98`). O endpoint obtém o ID do resultado do convite, e não de um campo livre do cliente (`app/api/admin/companies/route.ts:105-124`).
+
+**Classificação:** **CONFIRMADO NO CÓDIGO** — os fluxos de escrita identificados são expostos por rotas administrativas e verificam papel no servidor; a RPC versionada restringe sua execução a `service_role`. **NÃO ENCONTRADO NO CÓDIGO ANALISADO** — não foi achado caminho comum que aceite do navegador alteração de `role` ou `company_id`. **PRECISA DE TESTE** — confirmar que chamadas diretas autenticadas e tentativas de alterar os próprios campos são efetivamente negadas no banco remoto.
+
+## 4. Bloqueio de empresa com sessão aberta
+
+- `proxy.ts:50-51` limita a checagem de autorização de página às rotas `/painel/**`; o proxy não faz ali uma checagem de status para toda rota de API.
+- `proxy.ts:61-89` valida claims, lê profile e, para `company_user`, lê o status atual da empresa. Se a leitura falhar, a empresa não existir ou o status não for `active`, redireciona para `/sem-permissao`. Isso deve bloquear a navegação do painel em uma sessão cuja autenticação ainda seja válida, desde que essas consultas RLS funcionem como esperado.
+- As rotas administrativas têm sua própria autorização (`lib/admin-auth.ts:11-35`), que só permite o administrador global. Não foram encontradas outras APIs de negócio no inventário de rotas local.
+- A migration contém guardas **somente de SELECT**: `companies_active_status_guard` (`supabase/migrations/20261030000100_admin_company_management.sql:5-16`) e `profiles_active_company_guard` (`:18-41`). Elas pretendem impedir leitura de profile/empresa por empresa bloqueada, se a migration estiver implantada e as funções auxiliares fizerem o que o contexto informado descreve.
+- O bloqueio de empresa não revoga a sessão do Supabase Auth. Também não se pode concluir, apenas com guardas SELECT, que escritas por outros caminhos ou futuras APIs sejam recusadas.
+
+**Classificação:** **CONFIRMADO NO CÓDIGO** — o acesso às páginas `/painel/**` verifica o estado atual da empresa no servidor. **DEPENDE DA CONFIGURAÇÃO REMOTA DO SUPABASE** — as guardas RLS de leitura só produzem esse efeito no banco se estiverem implantadas e corretas. **NÃO ENCONTRADO NO CÓDIGO ANALISADO** — APIs empresariais adicionais ou revogação de sessão por bloqueio não foram encontradas. **PRECISA DE TESTE** — repetir chamadas com sessão aberta após bloquear a empresa, tanto para painel como para API e acesso direto ao banco.
+
+## 5. Uso e exposição de chave privilegiada
+
+- `lib/supabase-admin.ts:1` importa `server-only`; `:5-21` lê `SUPABASE_SECRET_KEY` no servidor e constrói cliente sem persistência de sessão.
+- As referências encontradas a `createAdminClient()` estão nos dois handlers administrativos e são executadas depois da autorização: `app/api/admin/companies/route.ts:103-105` e `app/api/admin/companies/[id]/route.ts:55-57`.
+- `proxy.ts:19-26` usa a chave publishable pública, não a chave secreta.
+- A busca estática não encontrou importação do módulo administrativo por componente cliente nem uso de `NEXT_PUBLIC_SUPABASE_SECRET_KEY`.
+
+**Classificação:** **CONFIRMADO NO CÓDIGO** — a chave privilegiada é lida por módulo marcado `server-only` e os usos encontrados estão nas rotas server-side autorizadas. **NÃO ENCONTRADO NO CÓDIGO ANALISADO** — não foi localizada referência que envie a chave ao navegador. **PRECISA DE TESTE** — uma inspeção do bundle de produção e dos artefatos implantados pode confirmar que nenhum segredo foi incorporado por configuração externa; nenhum valor de segredo foi lido nesta auditoria.
+
+## 6. Necessidade de políticas RLS de escrita
+
+O contexto remoto fornecido informa grants `SELECT` para `authenticated` nas duas tabelas e políticas existentes apenas para `SELECT`. A migration local também cria somente políticas `SELECT`; ela não cria políticas de escrita para empresas ou perfis.
+
+- Para `authenticated` comum, INSERT/UPDATE/DELETE diretos precisam continuar negados por grants efetivos e RLS. A informação fornecida de que não apareceram grants explícitos de escrita é um indício, mas não comprova privilégios efetivos herdados de `PUBLIC`, grants por coluna, ownership, funções `SECURITY DEFINER` ou outros mecanismos remotos.
+- O fluxo intencional de cadastro cria empresa e profile pela RPC privilegiada. Portanto, não se deve adicionar políticas amplas de escrita para `authenticated` sem requisito funcional e revisão do modelo de autorização.
+- A atualização de status usa `service_role` via API após autorização administrativa; RLS não protege operações feitas por uma chave que ignora RLS. A segurança desse caminho depende do controle server-side da rota e da proteção da chave.
+- Outras tabelas empresariais e futuras funcionalidades de escrita não podem ser avaliadas a partir desta migration isolada. Cada tabela exposta precisa de grants e políticas adequados ao seu conjunto real de operações.
+
+**Classificação:** **DEPENDE DA CONFIGURAÇÃO REMOTA DO SUPABASE** — confirmar grants efetivos e ausência de funções/triggers remotos que ofereçam escrita adicional. **CONFIRMADO NO CÓDIGO** — não há política de escrita criada pela migration analisada; as escritas implementadas passam pela rota/RPC administrativas identificadas. A existência de RLS, isoladamente, não demonstra isolamento seguro.
+
+## 7. Testes somente de leitura recomendados para a próxima etapa
+
+Executar em ambiente controlado com duas empresas e contas de teste, sem usar `service_role` para representar usuário comum:
+
+1. Com sessão `company_user` da Empresa A, consultar via API autenticada e PostgREST cada tabela empresarial relevante, incluindo registros da Empresa B; verificar que não são retornados.
+2. Tentar, em transação de teste descartável ou ambiente dedicado, INSERT com `company_id` da Empresa B, UPDATE de registro alheio, tentativa de mudar o próprio `profiles.company_id`/`role` e DELETE. Registrar erros e confirmar que nenhum dado mudou. Se a auditoria exigir proibição absoluta de escrita, não executar esses ensaios no banco de produção; usar inspeção de privilégios e ambiente de teste.
+3. Como usuário comum, chamar diretamente `POST /api/admin/companies`, `PATCH /api/admin/companies/{id}` e a RPC `admin_create_company_for_user`; esperar negação e verificar que não houve efeito.
+4. Manter sessão de Empresa A aberta, bloquear a empresa como administrador e testar novamente `/painel/**`, APIs existentes e consultas diretas. Distinguir redirecionamento de interface, resposta da API e negação RLS; a sessão Auth pode continuar válida.
+5. Inspecionar no SQL Editor, somente leitura, grants efetivos, RLS/FORCE RLS, políticas, privilégios de execução de funções, triggers, views e migrations aplicadas. Comparar resultado remoto com a migration versionada, sem assumir que são iguais.
+6. Revisar o bundle de produção e configurações de deploy para garantir que `SUPABASE_SECRET_KEY` não aparece em código ou artefatos enviados ao cliente, sem imprimir o valor da variável.
+
+**Classificação:** **PRECISA DE TESTE** — nenhum desses testes foi executado nesta etapa. Esta análise é estática e não comprova o comportamento do banco remoto.
+
+## 8. Limitações e conclusão
+
+O repositório versiona apenas a migration `supabase/migrations/20261030000100_admin_company_management.sql`; ela não representa necessariamente o schema completo nem o estado remoto. O usuário informou que a tabela de histórico `supabase_migrations.schema_migrations` não foi encontrada em consulta anterior. Não foram consultados o SQL Editor, catálogo remoto, logs, bundle implantado ou valores de configuração.
+
+**Conclusão — PARCIALMENTE VALIDADO.** Foram localizados e revisados os caminhos locais de escrita em `companies` e `profiles`: criação via RPC privilegiada acionada por endpoint administrativo e atualização de status de `companies` por endpoint administrativo. Não foi encontrado caminho comum para alterar `role`/`company_id`, nem exclusão direta dessas tabelas no código analisado. A autorização server-side e a proteção de chave têm evidência estática no código. O estado efetivo de grants, políticas, triggers, funções e comportamento após bloqueio ainda depende do Supabase remoto e de testes controlados. Não se declara a aplicação segura somente com base nesta revisão.
+
+## Versão resumida
+
+A escrita local identificada em `companies` e `profiles` ocorre na RPC `admin_create_company_for_user`, chamada pelo POST administrativo após verificar usuário e papel no servidor. O status de empresa é atualizado por PATCH igualmente protegido. Não foi encontrada escrita de perfil por usuário comum nem exclusão direta dessas tabelas. A chave `SUPABASE_SECRET_KEY` fica em módulo `server-only` e só é usada nos handlers server-side encontrados. O proxy bloqueia `/painel/**` quando a empresa está bloqueada, mas não revoga a sessão Auth; o bloqueio de outras operações depende de RLS e de não existirem caminhos remotos adicionais. Grants efetivos, triggers e comportamento real ainda precisam de inspeção/teste no Supabase. Auditoria estática; nenhuma alteração de código ou banco foi feita.
