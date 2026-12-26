@@ -1,11 +1,36 @@
-import type { Metadata } from "next";
+
+import type { Metadata, Viewport } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "Topázio | Gestão empresarial",
-  description: "Fundação do sistema de gestão empresarial Topázio.",
+  title: {
+    default: "Topázio | Gestão empresarial",
+    template: "%s | Topázio",
+  },
+  description:
+    "Topázio é um sistema de gestão empresarial desenvolvido pela RumoFalcão.",
+  applicationName: "Topázio",
+  appleWebApp: {
+    capable: true,
+    title: "Topázio",
+    statusBarStyle: "default",
+  },
 };
 
-export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
-  return <html lang="pt-BR"><body>{children}</body></html>;
+export const viewport: Viewport = {
+  width: "device-width",
+  initialScale: 1,
+  themeColor: "#101C36",
+};
+
+export default function RootLayout({
+  children,
+}: Readonly<{
+  children: React.ReactNode;
+}>) {
+  return (
+    <html lang="pt-BR">
+      <body>{children}</body>
+    </html>
+  );
 }
