@@ -472,3 +472,791 @@ O repositório versiona apenas a migration `supabase/migrations/20261030000100_a
 ## Versão resumida
 
 A escrita local identificada em `companies` e `profiles` ocorre na RPC `admin_create_company_for_user`, chamada pelo POST administrativo após verificar usuário e papel no servidor. O status de empresa é atualizado por PATCH igualmente protegido. Não foi encontrada escrita de perfil por usuário comum nem exclusão direta dessas tabelas. A chave `SUPABASE_SECRET_KEY` fica em módulo `server-only` e só é usada nos handlers server-side encontrados. O proxy bloqueia `/painel/**` quando a empresa está bloqueada, mas não revoga a sessão Auth; o bloqueio de outras operações depende de RLS e de não existirem caminhos remotos adicionais. Grants efetivos, triggers e comportamento real ainda precisam de inspeção/teste no Supabase. Auditoria estática; nenhuma alteração de código ou banco foi feita.
+
+
+# Adendo — diagnóstico técnico geral do projeto Topázio
+
+**Data e hora:** 28/12/2026 às 18:09 (America/Fortaleza)
+**Escopo:** diagnóstico estático e somente de leitura do código e da configuração versionados disponíveis no checkout local. Não houve conexão com Supabase, GitHub ou Vercel, nem execução de testes ou comandos de alteração.
+
+## 1. Resumo executivo
+
+O checkout contém uma aplicação Next.js com autenticação Supabase, fluxo de recuperação de senha, proteção server-side das páginas do painel e uma área administrativa inicial para listar, cadastrar, bloquear e reativar empresas. A criação de empresa e profile é delegada a uma RPC SQL e o status é alterado por endpoint administrativo.
+
+O painel empresarial ainda é uma base de acesso e apresentação. Produtos, pedidos, financeiro, relatórios e atividades são mostrados como módulos futuros; não há rotas desses módulos no inventário local. Não foram encontradas páginas/componentes próprios de estoque ou configurações empresariais. O PWA tem manifest, ícones e metadata, mas não foi encontrada implementação de service worker ou estratégia offline.
+
+A migration local não é o schema completo. Ela referencia tabelas e duas funções auxiliares preexistentes, acrescenta guardas RLS de leitura e define a RPC de cadastro. Estado remoto, constraints, índices, triggers, políticas anteriores e dados reais não foram consultados nesta etapa. O relatório não considera a presença de RLS prova suficiente de isolamento.
+
+## 2. Tecnologias e dependências
+
+Fonte principal: `package.json` e `package-lock.json`.
+
+- Next.js App Router: declaração `^16.5.3` (`package.json:13`); a README descreve Next.js 16 (`README.md:7`).
+- React e React DOM: `^19.3.0` (`package.json:14-15`).
+- TypeScript: `^5.9.3` (`package.json:25`).
+- Supabase: `@supabase/ssr ^0.12.7` e `@supabase/supabase-js ^2.118.0` (`package.json:11-12`).
+- Estilo: Tailwind CSS 4 via `@tailwindcss/postcss` e import em `app/globals.css:1`, além de CSS próprio e estilos inline. Não foi encontrado framework visual de componentes.
+- Ferramentas: ESLint 9 com presets do Next (`eslint.config.mjs:1-7`), npm lockfile e TypeScript strict (`tsconfig.json:1-30`).
+- Não foram encontradas dependências dedicadas de formulários, validação de schema, ícones, gráficos, tabelas, toast ou estado global. O formulário usa validação HTML e estado React; a tabela administrativa é HTML.
+- Node.js: a README requer `20.9 ou superior` (`README.md:11-12`). `package.json` não define `engines`; a versão efetivamente instalada/ativa do Node não pôde ser confirmada nesta análise.
+- Scripts declarados: `dev`, `build`, `start`, `lint` e `typecheck`; não existe script `test` em `package.json:5-10`.
+
+## 3. Estrutura do projeto
+
+Inventário local relevante, sem `node_modules`:
+
+```text
+app/
+  api/admin/companies/route.ts
+  api/admin/companies/[id]/route.ts
+  auth/callback/route.ts
+  definir-senha/page.tsx
+  definir-senha/set-password-form.tsx
+  redefinir-senha/page.tsx
+  painel/page.tsx
+  painel/empresas/page.tsx
+  painel/empresas/companies-manager.tsx
+  page.tsx
+  login-form.tsx
+  sem-permissao/page.tsx
+  teste-login/page.tsx
+  teste-conexao/page.tsx
+  layout.tsx
+  globals.css
+  manifest.ts
+lib/
+  admin-auth.ts
+  supabase-admin.ts
+  supabase-client.ts
+  supabase-server.ts
+  supabase.ts
+public/icons/
+supabase/migrations/20261030000100_admin_company_management.sql
+docs/admin-company-testing.md
+README.md
+```
+
+Não foram encontrados diretórios próprios de `hooks`, `contexts`, `providers`, `services`, tipos compartilhados gerados pelo Supabase ou componentes gerais. Os componentes principais estão próximos às rotas; `CompaniesManager` é o componente cliente específico da administração de empresas. Não há sidebar ou layout independente para os módulos comerciais no inventário atual.
+
+## 4. Autenticação e recuperação de senha
+
+- Login: `app/login-form.tsx:9-18,68-88` alterna entre login e recuperação; no login chama `signInWithPassword`, e em sucesso navega para `/painel`. Mensagens de falha são genéricas; o código do erro de autenticação é registrado sem senha ou token (`:80-88`).
+- Recuperação: `app/login-form.tsx:27-67` valida a origem configurada para HTTPS ou localhost e chama `resetPasswordForEmail` com retorno local pelo callback. A mensagem de sucesso é genérica (`:59-66`).
+- Callback: `app/auth/callback/route.ts:4-9` restringe `next` a caminho local iniciado por `/`, rejeitando `//` e barras invertidas. `:11-51` processa PKCE `code` com `exchangeCodeForSession`, ou `token_hash` dos tipos `invite` e `recovery` com `verifyOtp`; falhas redirecionam com mensagem genérica. Logs registram categorias/códigos e status, não os valores de código/token.
+- Sessão: `lib/supabase-client.ts:1-11` cria cliente de navegador com `createBrowserClient`; `lib/supabase-server.ts:1-28` cria cliente SSR com cookies do Next. `proxy.ts:26-45` também atualiza cookies durante verificação de claims.
+- Definição de senha: `app/definir-senha/page.tsx:8-18` e `app/redefinir-senha/page.tsx:7-17` validam sessão no servidor com `getUser`. O formulário compartilhado (`app/definir-senha/set-password-form.tsx:20-42`) valida sessão novamente e chama `updateUser({ password })`, sem receber ID de outra conta. Há confirmação de senha e mínimo HTML de 12 caracteres (`:22-24,48-69`).
+- Logout: não foi encontrado fluxo de logout na interface normal nem chamada de logout em `app`/`lib`, exceto na página diagnóstica `app/teste-login/page.tsx:42`. **NÃO ENCONTRADO NO CÓDIGO ANALISADO:** ação de logout disponível ao usuário.
+- Links redirecionam para as telas de definir/redefinir senha; destinos e configuração dos templates do Supabase dependem do ambiente remoto. Não foi testado e-mail ou autenticação remota.
+- Não há fluxo administrativo separado para recuperação de senha: o login genérico expõe recuperação por e-mail para contas elegíveis; política operacional específica para administradores é uma decisão pendente.
+
+## 5. Perfis, permissões e rotas protegidas
+
+Os perfis usados no código são `rumofalcao_admin` e `company_user`.
+
+- `lib/admin-auth.ts:11-37` usa `auth.getUser()` no servidor, consulta o profile daquele usuário e só autoriza perfil `rumofalcao_admin` sem `company_id`. Falha de sessão retorna 401; demais casos negam com 403.
+- `proxy.ts:47-92` verifica claims e protege `/painel` e seus descendentes. Para usuário empresarial consulta perfil e status atual da empresa; role inválido, empresa bloqueada ou erro de leitura resulta em redirecionamento para `/sem-permissao`. Para sessão ausente, redireciona a `/` (`:50-89`).
+- `app/painel/page.tsx:13-61` repete verificações de usuário, profile, vínculo e status ativo. A página administrativa e APIs também verificam autorização no servidor (`app/painel/empresas/page.tsx:8-12`; `lib/admin-auth.ts:11-35`; rotas API listadas na seção 11).
+- `app/sem-permissao/page.tsx:3-10` é uma página estática de apresentação e contém texto dizendo que aquela tela, sozinha, não faz verificação. A proteção efetiva está nos guards que redirecionam para ela; não se deve tratar essa tela como mecanismo de autorização.
+- **CONFIRMADO NO CÓDIGO:** verificações server-side existem para o painel e os fluxos administrativos identificados. **DEPENDE DA CONFIGURAÇÃO REMOTA DO SUPABASE:** a leitura de perfis/empresas e RLS precisam estar corretamente configurados para que a decisão use dados confiáveis. Não há teste remoto nesta análise.
+
+## 6. Banco de dados e Supabase
+
+Arquivos: `supabase/migrations/20261030000100_admin_company_management.sql`, `lib/supabase*.ts`, consultas listadas nas rotas/páginas. Apenas uma migration SQL aparece no inventário local.
+
+O código e a migration referenciam:
+
+- `public.companies`: `id`, `name`, `status`, `created_at`, `updated_at` (migration `:70-72`; consultas em `app/api/admin/companies/route.ts:19-21` e `[id]/route.ts:58-62`).
+- `public.profiles`: `id`, `company_id`, `full_name`, `role`, `created_at`, `updated_at` (migration `:74-89`; leituras em `lib/admin-auth.ts:22-26` e `app/painel/page.tsx:25-29`).
+- A assinatura da RPC usa UUID para o ID do usuário e retorna UUID (`:44-52`). Isso não substitui a definição integral de tipos e constraints das tabelas.
+- A migration cria `admin_create_company_for_user` (`:44-93`), chama `public.is_rumofalcao_admin()` e `public.current_user_company_id()` nas guardas (`:11-14,24-39`), mas não define essas duas funções auxiliares. Não há definição local de triggers, índices, chaves estrangeiras, constraints completas ou schema base.
+- `companies_active_status_guard` e `profiles_active_company_guard` são políticas `AS RESTRICTIVE FOR SELECT` para `authenticated` (`:5-41`). A RPC é `SECURITY INVOKER`, exige `auth.role() = service_role`, insere empresa e perfil em transação e limita `EXECUTE` a `service_role` (`:44-98`).
+- A rota diagnóstica `app/teste-conexao/page.tsx:3-7` tenta ler `teste_conexao`; isso é apenas referência no código e não comprova que a tabela exista.
+
+Em etapa anterior, o usuário informou resultados remotos de RLS, grants e funções para `companies`/`profiles`; esses resultados estão registrados nos adendos anteriores de `relatorio.md`, mas não foram reconsultados nem validados aqui. A migration local não permite inferir o schema remoto inteiro.
+
+## 7. Isolamento e segurança dos dados
+
+- As páginas do painel usam sessão SSR e consultas com chave publishable (`lib/supabase-server.ts:4-28`, `proxy.ts:19-26`). As consultas de negócio atuais são poucas e limitadas a profile/empresa; não existe ainda módulo comercial com dados de produto/pedido para auditar.
+- As políticas da migration protegem leituras relacionadas a empresas bloqueadas, mas não definem políticas de escrita para tabelas comerciais. O código administrativo usa `service_role` via API; esse papel ignora RLS e por isso a proteção depende da autorização server-side e do isolamento da chave.
+- `lib/supabase-admin.ts:1-21` importa `server-only`, lê `SUPABASE_SECRET_KEY` apenas no servidor e desabilita persistência de sessão. `createAdminClient` é usado nas rotas administrativas encontradas depois da checagem do servidor (`app/api/admin/companies/route.ts:103-105`; `[id]/route.ts:55-57`). Não foi localizado uso da chave secreta em variável `NEXT_PUBLIC_*` nem importação do cliente administrativo por componente cliente.
+- `.env.example` contém nomes de configuração vazios e URL local; `.gitignore:1-5` ignora `.env*`, exceto `.env.example`. Os valores de `.env.local` não foram lidos nem reproduzidos.
+- A análise estática não confirma o bundle de produção, o ambiente de deploy, grants efetivos, triggers remotos ou ausência de caminhos externos. **PRECISA DE TESTE/INSPEÇÃO REMOTA:** isolamento entre duas empresas, acesso direto via PostgREST, escritas indevidas, bloqueio com sessão ativa e validação do bundle sem imprimir segredos.
+
+## 8. Painel administrativo
+
+- Página `app/painel/empresas/page.tsx:8-47`: verifica autorização, consulta empresas e mostra erro quando a lista não pode ser carregada.
+- `app/painel/empresas/companies-manager.tsx:16-31,177-242`: formulário de cadastro, busca local na lista recebida, tabela com status e ação bloquear/reativar. A busca é apenas filtro em memória; não há paginação.
+- Cadastro envia POST para `/api/admin/companies` (`companies-manager.tsx:33-63`); o endpoint autentica e autoriza, valida origem e campos, convida por e-mail e chama RPC (`app/api/admin/companies/route.ts:30-126`).
+- Alteração de status usa PATCH (`companies-manager.tsx:65-97`) e o servidor aceita apenas `active`/`blocked` depois de autorização e validações (`app/api/admin/companies/[id]/route.ts:10-62`).
+- A UI implementa estados busy, erro, sucesso, confirmação antes de bloquear/reativar. O endpoint fornece os dados reais consultados ao Supabase quando a configuração remota está disponível; isso não foi testado nesta auditoria.
+- **Não encontrado:** edição de nome, remoção de empresa, gestão de múltiplos usuários por empresa, paginação ou histórico/auditoria de mudanças.
+
+## 9. Painel empresarial
+
+`app/painel/page.tsx:13-61` autentica e identifica empresa pelo profile; para usuário empresarial valida `company_id` e status ativo, para administrador valida role e ausência de empresa. Exibe nome do usuário, empresa ou administração e um link administrativo quando a role é de administrador (`:90-114`).
+
+Os cartões em `app/painel/page.tsx:5-11,124-139` são rótulos de módulos planejados com “Disponível em etapa futura”. Não há sidebar, tabela de dados de empresa, configurações ou telas comerciais completas. O layout geral é simples e reutiliza classes globais.
+
+## 10. Situação dos módulos
+
+| Módulo | Página/componente encontrado | Integração e estado observado | Classificação |
+|---|---|---|---|
+| Início | `/painel`, `app/painel/page.tsx` | Lê sessão, profile e empresa; apresenta identificação e cartões futuros | Parcial: início autenticado, sem indicadores operacionais |
+| Produtos | Nenhuma rota ou componente próprio | Sem tabela/consulta de produto no código analisado | Planejado, não implementado |
+| Pedidos | Nenhuma rota ou componente próprio | Sem integração encontrada | Planejado, não implementado |
+| Financeiro | Nenhuma rota ou componente próprio | Sem integração encontrada | Planejado, não implementado |
+| Relatórios | Nenhuma rota ou componente próprio | Apenas cartão do painel | Planejado, não implementado |
+| Atividades | Nenhuma rota ou componente próprio | Apenas cartão do painel | Planejado, não implementado |
+| Configurações | Nenhuma rota empresarial própria | Sem funcionalidade encontrada | Não encontrado no código analisado |
+| Controle de estoque | Nenhuma rota ou componente próprio | Sem tabela/consulta de estoque encontrada | Não implementado; opção funcional pendente |
+
+Um cartão ou nome na lista do painel não equivale a módulo funcional. O banco remoto pode conter objetos que não estão versionados; não se presume sua existência.
+
+## 11. Integração Supabase, APIs e lógica server-side
+
+Clientes:
+
+- `lib/supabase-client.ts:1-11`: navegador, chave publishable, `createBrowserClient`.
+- `lib/supabase-server.ts:1-28`: cliente SSR com cookies do Next.
+- `lib/supabase-admin.ts:1-21`: cliente privilegiado server-only.
+- `lib/supabase.ts:1-13`: cliente simples `supabase-js` com chave publishable, usado pela página diagnóstica `teste-conexao`; não foi encontrada outra referência.
+
+Rotas API locais:
+
+| Rota e método | Finalidade, validações e acesso |
+|---|---|
+| `GET /api/admin/companies` — `app/api/admin/companies/route.ts:9-28` | Exige `getAdminAuthorization`; consulta e retorna lista de empresas ordenada por nome; responde erro genérico em falha de leitura. |
+| `POST /api/admin/companies` — `app/api/admin/companies/route.ts:30-189` | Exige autorização e origem confiável; valida tamanho, JSON, nome da empresa/responsável/e-mail e URL; chama convite Auth e RPC de criação. Se necessário, faz consulta de confirmação e limpeza compensatória do usuário Auth. Não é operação silenciosa: falhas retornam mensagens e status HTTP. |
+| `PATCH /api/admin/companies/[id]` — `app/api/admin/companies/[id]/route.ts:10-75` | Exige autorização e origem confiável; valida UUID e status; atualiza status e timestamp da empresa via cliente administrativo; trata erro e ausência de registro. |
+
+`app/auth/callback/route.ts:11-51` também é uma rota HTTP GET, de callback de autenticação, não uma API de dados. Não foram encontradas outras rotas API ou Server Actions no inventário. `app/teste-login` é página diagnóstica que autentica e depois encerra sua sessão de teste (`app/teste-login/page.tsx:20-42`); `app/teste-conexao` faz consulta de leitura a tabela de teste (`app/teste-conexao/page.tsx:3-7`). O proxy retorna 404 para essas duas páginas em produção (`proxy.ts:7-13`).
+
+## 12. Interface e padrões visuais
+
+`app/globals.css:1-32` importa Tailwind e define cores por variáveis CSS, fonte Arial/Helvetica, container responsivo, topbar, marca, eyebrow, card, botões, campos e notice. Páginas usam esses nomes de classe junto com bastante estilo inline. A administração usa tabela HTML com rolagem horizontal (`companies-manager.tsx:177-242`). Não foram encontradas bibliotecas de ícones, modal ou toast; a confirmação de status usa `window.confirm` (`:65-70`).
+
+Para manter consistência nos módulos futuros, os padrões existentes a reconhecer são fundo claro, verde de destaque, cards, campos rotulados, mensagens de erro/sucesso e container fluido. Não existe biblioteca de componentes formal nem sistema tipográfico além do CSS atual.
+
+## 13. PWA
+
+- Manifest gerado por `app/manifest.ts:4-35`, com nome, escopo `/`, `display: standalone`, cores e três ícones.
+- Ícones existentes: `public/icons/icon-192.png`, `icon-512.png` e `icon-maskable-512.png`.
+- Metadata Apple e viewport/theme color em `app/layout.tsx:5-23`.
+- Não foi encontrada dependência PWA, service worker, registro de worker, estratégia offline/cache, sincronização em segundo plano ou telas de instalação. A configuração Next está vazia em `next.config.ts:1-5`.
+- Estado: suporte básico de metadata/manifest presente; PWA operacional completo não confirmado e desenvolvimento consta como adiado na documentação (`README.md:41-45`).
+
+## 14. Git, GitHub e Vercel
+
+Na leitura local, branch atual reportada como `main`, HEAD `3e7e958` (2026-12-27, mensagem `1.19`) e `git status --porcelain` sem alterações reportadas no momento da inspeção. `git remote -v` não apresentou remoto configurado no checkout inspecionado. O `.gitignore` exclui `.env*`, mantendo `.env.example`.
+
+`package.json` contém scripts de build, lint e typecheck, e `next.config.ts` não apresenta configuração de deploy. Não foram encontrados arquivos locais de configuração Vercel ou GitHub no inventário. Não foi acessado GitHub/Vercel, não foi feito deploy e não há evidência sobre o estado da produção.
+
+## 15. Testes e qualidade
+
+- Não foram encontrados arquivos de testes automatizados, configuração de Jest/Vitest/Playwright ou script `test` no inventário e `package.json`.
+- Existem páginas diagnósticas temporárias `/teste-login` e `/teste-conexao`; não são suíte automatizada e retornam 404 em produção via proxy.
+- Há roteiro manual de administração e autenticação em `docs/admin-company-testing.md`, incluindo cenários de acesso, bloqueio, chave e links de convite/recuperação. O documento descreve testes a executar; não prova que tenham sido executados.
+- TypeScript está em modo `strict` (`tsconfig.json:1-30`) e ESLint usa presets Next (`eslint.config.mjs:1-7`).
+- Não executei `typecheck`, `lint`, `build` ou testes nesta análise. Portanto, não há resultado novo de validação dinâmica.
+- A tela `/sem-permissao` afirma que ela própria não verifica permissões, embora os guards de rota façam as verificações antes do redirecionamento; esse texto pode causar confusão de entendimento, mas não foi alterado.
+
+## 16. Desempenho e escalabilidade
+
+O principal ponto visível é a lista administrativa: a página consulta todas as empresas (`app/painel/empresas/page.tsx:14-19`) e o navegador filtra o conjunto com `useMemo` (`companies-manager.tsx:27-31`). Não há paginação ou busca no servidor. Isso pode aumentar transferência e renderização conforme o número de empresas crescer.
+
+O painel inicial faz leituras pequenas de profile e uma empresa (`app/painel/page.tsx:25-49`). Os módulos comerciais ainda não existem; por isso não há consultas de pedidos/produtos cuja carga ou índices possam ser avaliados. Índices, planos de execução, constraints e volume são informações do banco remoto e não foram verificados. Reutilização atual é limitada aos clientes Supabase e ao formulário compartilhado de senha.
+
+## 17. Pontos de atenção para o módulo Produtos
+
+Nada foi implementado nesta seção; são critérios de planejamento derivados do desenho atual.
+
+- Reutilizar as rotas protegidas do painel, `lib/supabase-server.ts` para leituras server-side, cliente browser apenas quando necessário e as classes de interface existentes. As verificações do servidor e RLS devem proteger operações, não apenas filtros na tela.
+- Projetar cada produto e categoria com vínculo obrigatório à empresa no banco; usar a identidade autenticada para derivar ou validar esse vínculo, e políticas que confiram tanto leitura quanto `WITH CHECK` de escrita. A empresa não deve poder enviar livremente outro `company_id` como se isso fosse autorização.
+- Códigos de produto devem ter unicidade no escopo da empresa (por exemplo, chave/constraint composta empresa + código no desenho futuro), não apenas validação JavaScript. A definição real exige revisar schema e regras funcionais antes de migration.
+- Categorias também devem ter escopo empresarial e validação para impedir associação de produto a categoria de outra empresa.
+- Para preservar histórico de pedidos, planejar itens de pedido que mantenham descrição/código/preço relevantes no momento da venda e regras de exclusão que não apaguem histórico. O modelo ainda precisa ser decidido e não existe no código atual.
+- Incluir paginação e busca server-side se o volume puder crescer; criar testes com duas empresas para leitura e escrita; manter o escopo isolado em rotas, consultas, constraints e RLS.
+- Evitar alterar os caminhos atuais de login, callback, proxy e administração sem testes de regressão. Os módulos comerciais devem ser rotas/componentes próprios, sem reaproveitar cliente privilegiado do administrador.
+
+## 18. Pendências e decisões futuras
+
+**Pendências técnicas visíveis ou não comprovadas:**
+
+- Verificar banco remoto completo: schema, grants, RLS/FORCE RLS, todas as políticas, funções, triggers, views, constraints, índices e migrations aplicadas. A única migration local não cobre tudo.
+- Executar testes de isolamento entre empresas e de empresa bloqueada com sessões existentes, incluindo acesso direto via API/PostgREST.
+- Testar fluxos de login, convite e recuperação em conta autorizada no Supabase real; verificar templates e URLs permitidas. Nenhum e-mail foi enviado nesta auditoria.
+- Definir e validar logout na interface comum; o logout localizado é apenas da página diagnóstica.
+- Avaliar paginação da lista administrativa conforme volume.
+- Implementar os módulos planejados, começando por Produtos conforme solicitação do projeto, com schema/RLS e testes próprios.
+- Decidir se as páginas diagnósticas permanecem no desenvolvimento ou são removidas em uma etapa autorizada; o proxy já as oculta em produção.
+
+**Decisões funcionais adiadas ou não encontradas:**
+
+- Limite de dispositivos simultâneos por conta e política de sessões simultâneas.
+- Recuperação de senha com orientação específica para contas administrativas; o fluxo genérico de recuperação já existe no código.
+- Controle de estoque opcional.
+- Desenvolvimento completo de PWA.
+- Manual de instruções em PDF.
+- Modelo de categorias, códigos de produto, histórico de preços e retenção de produtos usados em pedidos.
+- Regras de auditoria e histórico de alterações administrativas.
+
+## 19. Arquivos consultados
+
+- Configuração/dependências: `package.json`, `package-lock.json`, `tsconfig.json`, `next.config.ts`, `eslint.config.mjs`, `postcss.config.mjs`, `.gitignore`, `.env.example`, `AGENTS.md`.
+- Rotas/páginas e interface: `app/page.tsx`, `app/login-form.tsx`, `app/layout.tsx`, `app/globals.css`, `app/painel/page.tsx`, `app/painel/empresas/page.tsx`, `app/painel/empresas/companies-manager.tsx`, `app/sem-permissao/page.tsx`, `app/definir-senha/page.tsx`, `app/definir-senha/set-password-form.tsx`, `app/redefinir-senha/page.tsx`, `app/auth/callback/route.ts`, `app/api/admin/companies/route.ts`, `app/api/admin/companies/[id]/route.ts`, `app/teste-login/page.tsx`, `app/teste-conexao/page.tsx`, `app/manifest.ts`.
+- Integração e banco: `lib/admin-auth.ts`, `lib/supabase-admin.ts`, `lib/supabase-client.ts`, `lib/supabase-server.ts`, `lib/supabase.ts`, `proxy.ts`, `supabase/migrations/20261030000100_admin_company_management.sql`.
+- Documentação: `README.md`, `docs/admin-company-testing.md`.
+- Inventário de arquivos feito com `rg --files`, excluindo dependências internas de `node_modules`.
+
+## 20. Limitações e conclusão
+
+Esta análise cobre o código/configuração visível no checkout e não consulta serviços externos. Não confirma banco remoto, contas reais, estado do e-mail, bundle/deploy, produção, schema completo ou resultados de execução. A ausência de um arquivo de objeto de banco no repositório não prova que o objeto não exista remotamente; referências isoladas, como `teste_conexao`, também não provam que exista.
+
+**Conclusão:** a fundação de autenticação e administração está implementada localmente, enquanto módulos comerciais e PWA completo permanecem por fazer. A proteção de páginas e endpoints tem verificações no servidor, mas o isolamento final depende do banco e precisa de evidência remota/testes. O painel contém placeholders que não devem ser tratados como funcionalidades concluídas. Nenhuma correção foi feita.
+
+**Alteração realizada:** apenas este adendo foi acrescentado a `relatorio.md`, a pedido do usuário. Nenhum outro arquivo, banco, usuário, empresa ou serviço externo foi alterado. Não foram executados migrations, testes, build, lint ou typecheck.
+
+## Versão resumida
+
+O Topázio usa Next.js 16, React 19, TypeScript 5.9, Tailwind 4 e Supabase. Login, convite, recuperação de senha, proteção server-side do painel e administração básica de empresas estão presentes no código. O logout da interface comum não foi encontrado. Produtos, pedidos, financeiro, relatórios, atividades, configurações empresariais e estoque não estão implementados; os cartões são placeholders. O PWA tem manifest, metadata e ícones, sem service worker ou funcionamento offline identificado. A migration local cobre somente parte do banco, então schema, políticas, triggers, índices e comportamento remoto não foram confirmados. A lista administrativa não tem paginação. Não há suíte automatizada encontrada e nenhuma verificação foi executada nesta etapa. Só `relatorio.md` foi atualizado; não houve alteração no código, banco ou serviços.
+
+# Adendo — preparação do banco para Produtos e Categorias
+
+**Data e hora:** 29/12/2026 às 13:53 (America/Fortaleza)
+**Escopo:** desenho técnico e rascunho de migration, somente para revisão. Não foi criado arquivo de migration, não houve execução SQL, alteração de schema, alteração de código ou acesso ao Supabase remoto.
+
+## 1. Especificação funcional consultada
+
+O pedido não trouxe o PDF como anexo da conversa; encontrei e li `Topazio_Especificacao_Funcional_Modulo_Produtos_v1.pdf` na raiz do projeto. O documento é a versão 1.0, marcada como planejamento (`página 1`). A página 7 informa expressamente que complementa e prevalece sobre formulações diferentes nas páginas anteriores.
+
+Regras confirmadas pela especificação:
+
+- Produtos e serviços ficam no mesmo catálogo e têm tipo obrigatório `Produto` ou `Serviço` (páginas 2-3).
+- Nome, tipo e preço de venda são obrigatórios; código e descrição são opcionais. Não haverá imagem nem custo de aquisição no cadastro inicial (página 3).
+- O código é digitado pela empresa, não gerado pelo Topázio; deve ser único por empresa, com trim automático das pontas e preservação de espaços internos. Empresas diferentes podem repetir o mesmo código. A comparação case-sensitive/case-insensitive está pendente de confirmação expressa (páginas 3 e 7).
+- Categoria padrão `Outros` deve existir para cada empresa e não pode ser editada ou excluída. Categorias personalizadas podem ser criadas, editadas e excluídas. Ao excluir uma categoria com itens, os itens vão para `Outros` após confirmação (páginas 3-4).
+- **A categoria não deve ser tratada como obrigatória por enquanto.** A página 7 declara que essa decisão ainda não foi confirmada e manda prevalecer a proposta inicial de categoria opcional. Isso corrige a tabela da página 3 que a chamava obrigatória.
+- Estoque, custo de aquisição e cadastro em lote ficam fora desta primeira etapa (páginas 4-5).
+- Itens associados a pedidos futuros precisam preservar nome, código, preço e demais dados históricos pertinentes; pedidos antigos não podem ser comprometidos (páginas 4-5).
+- A listagem futura deve paginar (25 por padrão; opções 25, 50 e 100), pesquisar por nome/código, filtrar por categoria/tipo e ordenar por nome, preço e data (páginas 2 e 5).
+
+## 2. Convenção local e compatibilidade com a estrutura existente
+
+Há uma única migration versionada: `supabase/migrations/20261030000100_admin_company_management.sql`. Ela usa prefixo de data/hora, transação `BEGIN`/`COMMIT`, qualifica objetos como `public.*`, fixa `search_path = ''` na função administrativa e concede a RPC somente a `service_role` (`migration:3-4,44-52,95-100`). A nova migration, se aprovada, deverá receber prefixo timestamp único no mesmo padrão. Nenhum arquivo de migration foi criado nesta etapa.
+
+A migration existente mostra que `companies` possui ao menos `id`, `name`, `status`, `created_at` e `updated_at`, e usa IDs UUID na RPC (`migration:44-52,70-89`). O código e as funções existentes identificam o vínculo empresarial por `profiles.company_id`; `public.current_user_company_id()` aparece nas guardas SQL (`migration:11-14,32-39`). Conforme contexto remoto fornecido anteriormente pelo usuário, essa helper retorna a empresa do perfil autenticado `company_user`; isso não foi reconsultado nesta etapa.
+
+A migration local não contém o DDL completo de `companies`/`profiles` nem a definição da helper. Antes de transformar este rascunho em migration executável, é necessário confirmar no banco remoto o tipo exato de `companies.id`, constraints, grants das helpers e o estado de RLS. O desenho abaixo usa UUID porque a RPC atual usa UUID, mas o tipo de `company_id` deverá ser idêntico ao tipo real de `companies.id`.
+
+## 3. Modelo proposto
+
+### `public.categories`
+
+- `id uuid` como PK.
+- `company_id uuid NOT NULL` como FK para `companies.id`, vinculando categoria a uma empresa.
+- `name text NOT NULL`, sem string vazia ou só espaços.
+- `is_system boolean NOT NULL DEFAULT false`, marcando a categoria gerenciada pelo sistema.
+- `created_at` e `updated_at` como `timestamptz`.
+- `UNIQUE (company_id, id)` para permitir FK composta a partir de products e provar que a categoria referenciada é da mesma empresa.
+- Índice único parcial em `company_id WHERE is_system`, garantindo no máximo uma categoria de sistema por empresa. `CHECK` impede `is_system=true` com nome diferente de `Outros`.
+
+Não imponho unicidade de nomes para categorias personalizadas, pois essa regra não consta da especificação. Também não proíbo neste rascunho que a empresa crie uma categoria personalizada chamada `Outros`; esse comportamento deve ser decidido para evitar duas categorias visualmente homônimas.
+
+### `public.products`
+
+- `id uuid` como PK.
+- `company_id uuid NOT NULL` como FK a `companies.id`.
+- `category_id uuid NULL`, conforme esclarecimento da página 7. Quando preenchido, FK composta `(company_id, category_id)` para `categories(company_id, id)`, impedindo associação cruzada mesmo se a aplicação enviar ID de outra empresa. A exclusão de categoria personalizada será feita primeiro pela RPC que move seus itens para `Outros`, então a FK usa `ON DELETE RESTRICT`.
+- `name text NOT NULL`, não vazio.
+- `item_type text NOT NULL`, `CHECK` limitado a `product`/`service`.
+- `code text NULL`, opcional e manual. Trigger no banco aplica `btrim`, converte resultado vazio em `NULL` e preserva espaços internos.
+- `description text NULL`.
+- `sale_price numeric(12,2) NOT NULL`, com `CHECK (sale_price >= 0)`. A precisão/escala é uma proposta para valores monetários de duas casas; validar antes da migration se há necessidade de preço com outra precisão/moeda.
+- `created_at` e `updated_at` como `timestamptz`.
+
+Não incluo campos de imagem, custo de aquisição, quantidade ou movimentação de estoque. Também não crio tabela de pedidos nesta etapa. Para a integração futura, itens de pedido precisam manter snapshots do nome/código/preço e das demais informações relevantes no momento do pedido. A política futura de FK para produto excluído deve preservar esses snapshots; não deve depender do valor atual em `products`.
+
+### Índices iniciais
+
+- `categories(company_id, name)` para catálogo e ordenação de categorias.
+- `products(company_id, name, id)` para listagem por nome/paginação.
+- `products(company_id, item_type)` e `products(company_id, category_id)` para filtros.
+- `products(company_id, sale_price, id)` e `products(company_id, created_at DESC, id)` para ordenações previstas.
+- Índice de código único por empresa, ainda pendente da escolha de sensibilidade a caixa descrita na seção 6.
+- Busca por substring (`ILIKE '%texto%'`) pode precisar `pg_trgm`/GIN. O tipo de busca e a disponibilidade da extensão devem ser confirmados antes de adicionar essa dependência; não proponho instalar extensão automaticamente.
+
+## 4. Categoria `Outros` para empresas atuais e futuras
+
+Para empresas que já existem, a migration faria `INSERT ... SELECT` em `categories` usando `companies.id`, com `is_system=true`, antes de ativar RLS na nova tabela. Para empresas criadas depois, será necessário um trigger `AFTER INSERT ON public.companies` que insere `Outros` na mesma transação. Assim, a criação e a categoria padrão são atômicas: se a inserção da categoria falhar, a transação que cria a empresa deve falhar também.
+
+Esse trigger não adiciona coluna nem altera constraints de `companies`, mas adiciona um efeito à criação de toda nova empresa. É uma dependência explícita do requisito de criação automática e modifica o comportamento de inserção da tabela existente. O conteúdo fica apenas proposto; a criação desse trigger requer aprovação e validação da migration, conforme os limites definidos pelo usuário. O caminho conhecido `admin_create_company_for_user` faz `INSERT` em `companies`, então receberia a categoria pelo trigger sem alterar a função existente (`supabase/migrations/20261030000100_admin_company_management.sql:70-89`).
+
+A proteção de `Outros` teria duas camadas: `is_system` e unicidade parcial no banco; e políticas RLS que permitem SELECT, mas negam UPDATE/DELETE de linhas `is_system=true`, além de não permitir que usuário autenticado crie/transforme uma categoria em categoria de sistema. `service_role` e o proprietário do banco continuam sendo papéis privilegiados; a proteção é contra usuários empresariais autenticados.
+
+## 5. RLS e privilégios propostos
+
+As duas tabelas novas terão RLS habilitado e `FORCE ROW LEVEL SECURITY`. Para `authenticated`, grants CRUD serão acompanhados por políticas para cada comando, todas restringindo `company_id = public.current_user_company_id()` e exigindo empresa ativa. `WITH CHECK` em INSERT/UPDATE também verifica o vínculo novo, impedindo que uma empresa transfira um registro para outro `company_id`.
+
+A condição de empresa ativa consultará `public.companies` para o mesmo `company_id` e status `active`. A migration existente já instala política restritiva de SELECT em companies que oculta empresas bloqueadas (`supabase/migrations/20261030000100_admin_company_management.sql:5-16`). O efeito real depende de essa policy e a helper estarem implantadas como relatado, por isso é obrigatório validar no projeto de teste e conferir o catálogo remoto.
+
+O acesso inicial fica apenas para `company_user` da própria empresa por meio da helper atual. Um administrador global não receberá política RLS para ler todas as empresas nesta etapa; eventual suporte administrativo aos produtos deverá ser tratado em fluxo específico server-side e autorizado separadamente, sem expor chave privilegiada ao navegador.
+
+Para inserir automaticamente a categoria no trigger de criação da empresa, a migration precisa garantir que o contexto que insere a linha em `companies` também possa inserir em `categories`. O caminho conhecido usa `service_role`; o rascunho prevê grant mínimo de INSERT a `service_role` em categories para o trigger. Não há concessão de chave ou privilégio ao cliente do navegador.
+
+## 6. Pendências funcionais que impedem fechar o índice único de código
+
+A especificação ordena não assumir as duas decisões da página 7. A categoria opcional está resolvida pela própria nota final e foi adotada no modelo. A comparação do código não está resolvida:
+
+- **Case-sensitive:** após trim, `PROD-001` e `prod-001` são códigos diferentes. Índice candidato: `UNIQUE (company_id, code) WHERE code IS NOT NULL`.
+- **Case-insensitive:** após trim, os dois exemplos são duplicados. Índice candidato: `UNIQUE (company_id, lower(code)) WHERE code IS NOT NULL`.
+
+A migration final deve conter exatamente uma opção, aprovada pelo usuário. Até essa confirmação, o bloco abaixo deixa a criação do índice como TODO e não é SQL completo para aplicação. A regra confirmada já garante que códigos idênticos não se repetem dentro da empresa e podem repetir em empresas diferentes.
+
+## 7. Exclusão de categorias com produtos vinculados
+
+Uma constraint sozinha não atende à especificação de mover produtos para `Outros` antes da exclusão. Proponho RPC `SECURITY INVOKER`, com `search_path=''`, sem `company_id` como parâmetro: ela deriva a empresa pela sessão autenticada, bloqueia categoria de sistema, encontra `Outros` da mesma empresa, atualiza todos os produtos vinculados e exclui a categoria personalizada na mesma transação.
+
+A RPC executa como o usuário autenticado e permanece sujeita às políticas de UPDATE/DELETE. ID de outra empresa não passa na consulta nem nas políticas. Se não houver categoria padrão, a função falha sem apagar a categoria; essa situação deve ser corrigida como inconsistência de provisionamento, não silenciosamente ignorada. `SECURITY DEFINER` não é necessário para essa operação.
+
+## 8. Conteúdo proposto da migration (rascunho para revisão, não executado)
+
+Nome futuro: `<timestamp>_products_categories.sql`, seguindo a convenção observada. O bloco ainda não pode ser aplicado antes de confirmar tipo real de `companies.id`, helper/funções/grants e a sensibilidade do código.
+
+```sql
+begin;
+
+create table public.categories (
+  id uuid primary key default gen_random_uuid(),
+  company_id uuid not null
+    references public.companies (id) on delete restrict,
+  name text not null
+    check (length(btrim(name)) > 0),
+  is_system boolean not null default false,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  constraint categories_company_id_id_key unique (company_id, id),
+  constraint categories_system_name_check
+    check (not is_system or name = 'Outros')
+);
+
+create unique index categories_one_system_per_company_uidx
+  on public.categories (company_id)
+  where is_system;
+
+create index categories_company_name_idx
+  on public.categories (company_id, name, id);
+
+create table public.products (
+  id uuid primary key default gen_random_uuid(),
+  company_id uuid not null
+    references public.companies (id) on delete restrict,
+  category_id uuid null,
+  name text not null
+    check (length(btrim(name)) > 0),
+  item_type text not null
+    check (item_type in ('product', 'service')),
+  code text null,
+  description text null,
+  sale_price numeric(12, 2) not null
+    check (sale_price >= 0),
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  constraint products_category_same_company_fk
+    foreign key (company_id, category_id)
+    references public.categories (company_id, id)
+    on delete restrict
+);
+
+create index products_company_name_idx
+  on public.products (company_id, name, id);
+create index products_company_type_idx
+  on public.products (company_id, item_type);
+create index products_company_category_idx
+  on public.products (company_id, category_id);
+create index products_company_price_idx
+  on public.products (company_id, sale_price, id);
+create index products_company_created_idx
+  on public.products (company_id, created_at desc, id);
+
+-- Categoria padrão para as empresas já existentes.
+insert into public.categories (company_id, name, is_system)
+select company.id, 'Outros', true
+from public.companies as company
+on conflict (company_id) where is_system do nothing;
+
+-- Categorias de novas empresas são criadas na mesma transação do INSERT da empresa.
+create function public.seed_default_product_category()
+returns trigger
+language plpgsql
+security invoker
+set search_path = ''
+as $function$
+begin
+  insert into public.categories (company_id, name, is_system)
+  values (new.id, 'Outros', true)
+  on conflict (company_id) where is_system do nothing;
+  return new;
+end;
+$function$;
+
+create trigger companies_seed_default_product_category
+  after insert on public.companies
+  for each row execute function public.seed_default_product_category();
+
+grant insert on public.categories to service_role;
+
+-- Aplica trim automático ao código; espaços internos permanecem intactos.
+create function public.normalize_product_code_and_touch()
+returns trigger
+language plpgsql
+security invoker
+set search_path = ''
+as $function$
+begin
+  new.code := nullif(btrim(new.code), '');
+  new.updated_at := now();
+  return new;
+end;
+$function$;
+
+create trigger products_normalize_code_and_touch
+  before insert or update on public.products
+  for each row execute function public.normalize_product_code_and_touch();
+
+-- PENDENTE: escolher exatamente um índice após a decisão case-sensitive.
+-- Case-sensitive:
+-- create unique index products_company_code_uidx
+--   on public.products (company_id, code) where code is not null;
+-- Case-insensitive:
+-- create unique index products_company_code_uidx
+--   on public.products (company_id, lower(code)) where code is not null;
+
+alter table public.categories enable row level security;
+alter table public.categories force row level security;
+alter table public.products enable row level security;
+alter table public.products force row level security;
+
+revoke all on public.categories, public.products from public, anon, authenticated;
+grant select, insert, update, delete
+  on public.categories, public.products to authenticated;
+
+create policy categories_select_own_active_company
+on public.categories for select to authenticated
+using (
+  company_id = public.current_user_company_id()
+  and exists (
+    select 1 from public.companies as c
+    where c.id = categories.company_id and c.status = 'active'
+  )
+);
+
+create policy categories_insert_custom_own_company
+on public.categories for insert to authenticated
+with check (
+  company_id = public.current_user_company_id()
+  and not is_system
+  and exists (
+    select 1 from public.companies as c
+    where c.id = categories.company_id and c.status = 'active'
+  )
+);
+
+create policy categories_update_custom_own_company
+on public.categories for update to authenticated
+using (
+  company_id = public.current_user_company_id()
+  and not is_system
+  and exists (
+    select 1 from public.companies as c
+    where c.id = categories.company_id and c.status = 'active'
+  )
+)
+with check (
+  company_id = public.current_user_company_id()
+  and not is_system
+  and exists (
+    select 1 from public.companies as c
+    where c.id = categories.company_id and c.status = 'active'
+  )
+);
+
+create policy categories_delete_custom_own_company
+on public.categories for delete to authenticated
+using (
+  company_id = public.current_user_company_id()
+  and not is_system
+  and exists (
+    select 1 from public.companies as c
+    where c.id = categories.company_id and c.status = 'active'
+  )
+);
+
+create policy products_select_own_active_company
+on public.products for select to authenticated
+using (
+  company_id = public.current_user_company_id()
+  and exists (
+    select 1 from public.companies as c
+    where c.id = products.company_id and c.status = 'active'
+  )
+);
+
+create policy products_insert_own_active_company
+on public.products for insert to authenticated
+with check (
+  company_id = public.current_user_company_id()
+  and exists (
+    select 1 from public.companies as c
+    where c.id = products.company_id and c.status = 'active'
+  )
+);
+
+create policy products_update_own_active_company
+on public.products for update to authenticated
+using (
+  company_id = public.current_user_company_id()
+  and exists (
+    select 1 from public.companies as c
+    where c.id = products.company_id and c.status = 'active'
+  )
+)
+with check (
+  company_id = public.current_user_company_id()
+  and exists (
+    select 1 from public.companies as c
+    where c.id = products.company_id and c.status = 'active'
+  )
+);
+
+create policy products_delete_own_active_company
+on public.products for delete to authenticated
+using (
+  company_id = public.current_user_company_id()
+  and exists (
+    select 1 from public.companies as c
+    where c.id = products.company_id and c.status = 'active'
+  )
+);
+
+create function public.delete_category_and_reassign_products(p_category_id uuid)
+returns void
+language plpgsql
+security invoker
+set search_path = ''
+as $function$
+declare
+  v_company_id uuid := public.current_user_company_id();
+  v_other_id uuid;
+begin
+  if v_company_id is null then
+    raise exception 'company context required' using errcode = '42501';
+  end if;
+
+  select c.id into v_other_id
+  from public.categories as c
+  where c.company_id = v_company_id and c.is_system
+  for update;
+
+  if v_other_id is null then
+    raise exception 'default category missing' using errcode = '23514';
+  end if;
+
+  if p_category_id = v_other_id then
+    raise exception 'system category cannot be deleted' using errcode = '42501';
+  end if;
+
+  update public.products
+  set category_id = v_other_id
+  where company_id = v_company_id and category_id = p_category_id;
+
+  delete from public.categories
+  where id = p_category_id
+    and company_id = v_company_id
+    and not is_system;
+
+  if not found then
+    raise exception 'category not found or not deletable' using errcode = 'P0002';
+  end if;
+end;
+$function$;
+
+revoke all on function public.delete_category_and_reassign_products(uuid)
+  from public, anon;
+grant execute on function public.delete_category_and_reassign_products(uuid)
+  to authenticated;
+
+commit;
+```
+
+Este é um rascunho para revisão, não uma migration pronta: a escolha do índice de código permanece comentário pendente; os IDs devem ser compatibilizados com o tipo real; `gen_random_uuid()` deve ser confirmado no PostgreSQL remoto; e nomes de policies/funções devem ser verificados contra objetos remotos antes da criação. As políticas assumem que `current_user_company_id()` está correta e que o usuário autenticado pode ler somente a linha ativa da própria empresa sob as policies de `companies`.
+
+### Ajustes necessários antes de converter o rascunho em SQL final
+
+1. Confirmar formalmente se códigos diferindo apenas em caixa são iguais ou diferentes. A especificação manda não supor isso.
+2. Confirmar tipo/PK e políticas reais de `companies`, definição/execute grants de `current_user_company_id()`, versão PostgreSQL e disponibilidade de `gen_random_uuid()`.
+3. Conferir que as consultas `EXISTS` às empresas respeitam a policy restritiva de SELECT no contexto real e negam empresa bloqueada.
+4. Validar grants do papel que executará o trigger de criação de `Outros`; o grant proposto é mínimo para `service_role` inserir em categories.
+5. Decidir se categorias personalizadas podem ter nomes repetidos, inclusive uma categoria personalizada chamada `Outros`. Não foi definida unicidade de nome na especificação.
+6. Validar o campo de preço (`numeric(12,2)`, moeda e escala) conforme o uso real esperado.
+7. Confirmar que incluir o trigger `AFTER INSERT` em `companies` é a integração autorizada para provisionar novas categorias padrão. Ele não altera colunas existentes, mas amplia o efeito da criação da empresa.
+8. Definir estratégia de busca: prefixo/exato ou substring; GIN/`pg_trgm` só após confirmar extensão e comportamento.
+
+## 9. Validação necessária antes de qualquer aplicação
+
+- Primeiro, rodar as consultas de inspeção já preparadas no adendo de auditoria do relatório, apenas para verificar schema, policies, grants e helpers. Isso é leitura.
+- Depois de fechar as pendências funcionais/técnicas, revisar o SQL final em ambiente Supabase descartável/de teste.
+- Testar com duas empresas e dois usuários `company_user`: cada um não pode ler, inserir, alterar, mover, excluir ou associar categoria/produto da outra empresa.
+- Testar empresa bloqueada com sessão aberta: operações de leitura e escrita em products/categories devem falhar no banco, não apenas no proxy.
+- Testar categoria `Outros`: provisionamento para empresa existente e nova; SELECT permitido; UPDATE/DELETE negados; não pode ser duplicada.
+- Testar categoria personalizada com produtos: RPC move todos para `Outros` e exclui a categoria na mesma transação. Em falha, nenhum produto fica parcialmente movido.
+- Testar código: trim nas pontas, espaços internos preservados, repetição entre empresas aceita e duplicação na mesma empresa rejeitada. Fazer o teste de caixa conforme a decisão ainda pendente.
+- Testar tipos, preço obrigatório, zero e valores no limite definido; verificar consultas paginadas e índices com volume representativo sem leitura integral do catálogo.
+- Validar que as rotas atuais de login, painel e administração continuam funcionando depois da migration no ambiente de teste.
+
+Não executei nenhum desses testes. Testes que escrevem devem ocorrer somente no projeto de teste, com dados descartáveis; não há recomendação para experimentar INSERT/UPDATE/DELETE em produção.
+
+## 10. Conclusão e estado de aprovação
+
+O desenho incorpora o isolamento por `company_id`, FK composta para categoria da mesma empresa, RLS CRUD com `USING`/`WITH CHECK`, categoria de sistema `Outros`, provisionamento de empresas atuais/futuras e reatribuição atômica de itens ao excluir categoria. Estoque, imagem e custo de aquisição permanecem fora da estrutura inicial.
+
+A especificação consultada deixa duas decisões explícitas: categoria opcional (resolvida pela página 7) e comparação de caixa do código pendente. Por isso, o SQL exibido tem um bloco deliberadamente não selecionado e ainda não pode ser tratado como conteúdo final aplicável. Há também uma integração proposta por trigger em `companies`, que deve ser revisada por afetar o side-effect de criação de empresa.
+
+**Nenhuma migration foi criada ou aplicada e nenhum objeto/banco/código foi alterado.** O conteúdo acima é somente proposta para revisão. A criação de arquivo de migration e qualquer aplicação ficam aguardando aprovação explícita após as pendências serem resolvidas.
+
+## Versão resumida
+
+Foi lida a especificação PDF local. A página final prevalece: categoria fica opcional por enquanto e a regra sobre diferença entre maiúsculas/minúsculas em códigos ainda precisa de decisão. O desenho propõe `categories` e `products` com `company_id`, FK composta para impedir categoria de outra empresa, RLS em todos os comandos, unicidade do código por empresa, `Outros` protegido e reatribuição atômica de itens ao excluir categoria. Um trigger em `companies` provisionaria `Outros` para novas empresas; a migration também faria backfill das existentes. O SQL completo de revisão está neste adendo, mas não é aplicável até confirmar schema/helpers remotos, tipo/preço, busca e a decisão de caixa. Não foi criado arquivo de migration nem alterado o Supabase, código ou dados.
+
+# Adendo — categoria padrão quando não houver seleção
+
+**Data e hora:** 29/12/2026 às 17:27 (America/Fortaleza)
+**Escopo:** registrar a regra funcional de categoria padrão para Produtos e corrigir o desenho/rascunho da migration apresentado no adendo anterior. Nenhum arquivo de migration foi criado e nenhum SQL foi executado no Supabase.
+
+## 1. Regra definida
+
+A empresa poderá deixar a categoria sem seleção no formulário. Nesse caso, o produto será associado automaticamente à categoria de sistema `Outros`. Portanto, a escolha é opcional na interface, mas todo produto persistido terá categoria: `products.category_id` será `NOT NULL`.
+
+A atribuição deve ser garantida no banco, para que a regra também valha em gravações feitas por caminhos diferentes da interface. Um trigger `BEFORE INSERT OR UPDATE` preencherá `category_id` com a categoria `Outros` da mesma empresa sempre que o valor recebido for `NULL`. Se a categoria padrão não existir, a operação deve falhar; não deve salvar produto sem categoria nem escolher categoria de outra empresa.
+
+Quando a empresa enviar uma categoria explícita, a FK composta `(company_id, category_id)` continuará exigindo que ela pertença à mesma empresa. A RLS continua sendo a barreira de autorização por empresa, junto às políticas `USING` e `WITH CHECK`.
+
+## 2. Correção do rascunho SQL anterior
+
+Este adendo substitui no rascunho anterior a definição `category_id uuid NULL` e o trigger que tratava somente código/data. O trecho corrigido é:
+
+```sql
+-- Na tabela products:
+category_id uuid not null,
+
+-- Trigger de normalização e categoria padrão:
+create function public.normalize_product_code_category_and_touch()
+returns trigger
+language plpgsql
+security invoker
+set search_path = ''
+as $function$
+begin
+  new.code := nullif(btrim(new.code), '');
+  new.updated_at := now();
+
+  if new.category_id is null then
+    select c.id
+      into new.category_id
+    from public.categories as c
+    where c.company_id = new.company_id
+      and c.is_system
+    limit 1;
+
+    if new.category_id is null then
+      raise exception 'default category missing' using errcode = '23514';
+    end if;
+  end if;
+
+  return new;
+end;
+$function$;
+
+create trigger products_normalize_code_category_and_touch
+  before insert or update on public.products
+  for each row execute function public.normalize_product_code_category_and_touch();
+```
+
+O trigger executa antes da validação `NOT NULL` e da FK composta. A criação de `Outros` para empresas existentes (backfill) e futuras (trigger na inserção de `companies`) continua necessária para que o fallback esteja provisionado. A categoria de outra empresa não é usada como alternativa.
+
+## 3. Efeitos para operações futuras
+
+- Criar produto omitindo `category_id` ou enviando `NULL`: associa `Outros` da própria empresa.
+- Criar produto com categoria válida da mesma empresa: mantém a categoria indicada.
+- Criar produto com categoria de outra empresa: a FK composta e RLS devem rejeitar a operação.
+- Excluir categoria personalizada com produtos: a operação transacional já proposta move esses produtos para `Outros` antes de excluir a categoria.
+- Excluir ou editar a categoria de sistema `Outros`: continua proibido para usuários empresariais pelas políticas propostas.
+- Se o provisionamento de `Outros` estiver inconsistente, a gravação que depende do fallback falha e exige correção do provisionamento.
+
+## 4. Pendências e estado
+
+A interpretação da categoria está definida: seleção opcional, associação persistida obrigatória com fallback automático para `Outros`. A decisão sobre códigos que diferem apenas por maiúsculas/minúsculas permanece pendente, assim como a confirmação dos tipos e objetos reais do banco remoto e a revisão final das permissões da função/trigger. O SQL segue como proposta não executável até essas verificações e aprovação explícita.
+
+Nenhuma tabela, trigger, política, migration ou dado foi criado ou alterado no projeto ou no Supabase. Este adendo registra somente a decisão e corrige o rascunho no relatório.
+
+## Versão resumida
+
+A empresa pode não selecionar categoria no formulário; nesse caso, o banco atribui `Outros` da própria empresa. Para garantir isso em todos os caminhos, `products.category_id` será `NOT NULL` e um trigger preencherá o padrão antes das constraints. Se `Outros` não existir, a gravação falha. A FK composta e a RLS continuam protegendo o vínculo empresarial. O rascunho anterior foi corrigido neste adendo; nenhuma migration ou mudança remota foi feita. A sensibilidade a maiúsculas/minúsculas dos códigos e as verificações do schema remoto seguem pendentes.
+
+# Adendo — comparação case-insensitive dos códigos
+
+**Data e hora:** 29/12/2026 às 17:29 (America/Fortaleza)
+**Escopo:** registrar a decisão sobre unicidade dos códigos e atualizar o rascunho de migration. Nenhum arquivo de migration foi criado e nenhum SQL foi executado no Supabase.
+
+## 1. Regra definida
+
+A comparação de códigos será case-insensitive dentro de cada empresa:
+
+- `PROD-001` e `prod-001` representam o mesmo código e não podem coexistir na mesma empresa.
+- Espaços no início e no fim são removidos antes da validação de unicidade.
+- Espaços internos são preservados, portanto `PROD 001` continua distinto de `PROD001`.
+- Empresas diferentes podem usar o mesmo código.
+
+## 2. Índice único do rascunho
+
+A alternativa case-insensitive passa a ser a única prevista no desenho. O trigger `products_normalize_product_code_category_and_touch` (registrado no adendo anterior) aplica `btrim` em `code` antes da validação das constraints e do índice. Em seguida, o índice compara o valor normalizado sem diferenciar caixa:
+
+```sql
+create unique index products_company_code_uidx
+  on public.products (company_id, lower(code))
+  where code is not null;
+```
+
+Código vazio ou composto apenas por espaços vira `NULL` no trigger e, por isso, fica fora do índice parcial. Espaços internos não são alterados. O escopo `company_id` permite que empresas distintas repitam um código.
+
+## 3. Atualização das pendências
+
+A decisão funcional de comparação de caixa está resolvida. O rascunho não deve mais apresentar a alternativa case-sensitive nem deixar a escolha do índice como TODO. Ainda é necessário confirmar os tipos e objetos reais do Supabase, os grants e o comportamento das helpers/policies, além de revisar o restante do SQL em ambiente de teste antes de qualquer aprovação para criação/aplicação da migration.
+
+A regra de categoria também permanece conforme o adendo anterior: seleção opcional no formulário; se omitida, o banco atribui `Outros` da própria empresa, e `products.category_id` é `NOT NULL`.
+
+Nenhuma migration ou objeto de banco foi criado, aplicado ou alterado. Este adendo atualiza apenas o registro da decisão e o desenho no relatório.
+
+## Versão resumida
+
+Códigos são únicos por empresa sem diferenciar maiúsculas/minúsculas: `PROD-001` e `prod-001` são duplicados. O trigger remove espaços das pontas e preserva espaços internos; o índice será `UNIQUE (company_id, lower(code)) WHERE code IS NOT NULL`. A decisão foi registrada; migration e banco não foram alterados. A validação dos objetos remotos e a revisão final do SQL seguem pendentes.
+
+# Adendo — confirmação do tipo de `companies.id`
+
+**Data e hora:** 29/12/2026 às 17:33 (America/Fortaleza)
+**Escopo:** registrar informação confirmada pelo usuário a partir de consultas anteriores ao Supabase. Não foi feita nova consulta remota nem executada alteração.
+
+## 1. Confirmação registrada
+
+Conforme informado pelo usuário, as consultas anteriores ao Supabase já confirmaram que `public.companies.id` é do tipo UUID. Assim, o desenho de `categories.company_id`, `products.company_id` e os vínculos relacionados poderá usar UUID compatível com a estrutura encontrada.
+
+## 2. Efeito no desenho e nas pendências
+
+A confirmação remove a necessidade de repetir a consulta do tipo de `companies.id`. A definição real desse campo não permanece pendente para o desenho.
+
+Continuam necessárias, antes de fechar a migration executável, as verificações ou revisões ainda não documentadas como concluídas: definição e privilégios das funções auxiliares; estado efetivo de RLS/grants e comportamento das policies; versão/recursos relevantes do PostgreSQL; e revisão do SQL no ambiente de teste. As decisões funcionais já registradas são: categoria omitida recebe `Outros` e os códigos são únicos por empresa usando `lower(code)` após trim das pontas.
+
+A informação de UUID foi aceita com base no resultado remoto relatado pelo usuário; não foi reconsultado nem validado independentemente nesta etapa. Nenhuma migration, tabela, dado ou configuração remota foi alterada.
+
+## Versão resumida
+
+O usuário confirmou que consultas anteriores já mostraram `companies.id` como UUID. O desenho pode usar UUID nos vínculos de Produtos e Categorias; não é necessário repetir essa consulta. Funções, grants/RLS e validação final do SQL ainda precisam ser revisados. Nenhuma consulta ou alteração remota foi feita agora.
